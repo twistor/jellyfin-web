@@ -1,10 +1,11 @@
 import { BaseItemKind } from '@jellyfin/sdk/lib/generated-client/models/base-item-kind';
 import type { BaseItemDto } from '@jellyfin/sdk/lib/generated-client/models/base-item-dto';
 import { CollectionType } from '@jellyfin/sdk/lib/generated-client/models/collection-type';
-import { useQuery } from '@tanstack/react-query';
+import { type FetchStatus, useQuery } from '@tanstack/react-query';
+import { useMemo } from 'react';
 import { CardShape } from 'components/cardbuilder/utils/shape';
 import { useApi } from '../../../../../hooks/useApi';
-import { addSection, getCardOptionsFromType, getItemTypesFromCollectionType, getTitleFromType, isLivetv, isMovies, isMusic, isTVShows, sortSections } from '../utils/search';
+import { addSection, getCardOptionsFromType, getItemTypesFromCollectionType, getTitleFromType, isLivetv, sortSections } from '../utils/search';
 import { useArtistsSearch } from './useArtistsSearch';
 import { usePeopleSearch } from './usePeopleSearch';
 import { useStudiosSearch } from './useStudiosSearch';
@@ -15,59 +16,31 @@ import { fetchItemsByType } from './fetchItemsByType';
 import { useProgramsSearch } from './useProgramsSearch';
 import { LIVETV_CARD_OPTIONS } from '../constants/liveTvCardOptions';
 
+// A disabled query stays pending with an idle fetch status, so only the searches that run are waited for
+const isWaiting = (query: { isPending: boolean, fetchStatus: FetchStatus }) => query.isPending && query.fetchStatus !== 'idle';
+
 export const useSearchItems = (
     parentId?: string,
     collectionType?: CollectionType,
     searchTerm?: string
 ) => {
-    const { data: artists, isPending: isArtistsPending } = useArtistsSearch(parentId, collectionType, searchTerm);
-    const { data: people, isPending: isPeoplePending } = usePeopleSearch(parentId, collectionType, searchTerm);
-    const { data: studios, isPending: isStudiosPending } = useStudiosSearch(parentId, collectionType, searchTerm);
-    const { data: videos, isPending: isVideosPending } = useVideoSearch(parentId, collectionType, searchTerm);
-    const { data: programs, isPending: isProgramsPending } = useProgramsSearch(parentId, collectionType, searchTerm);
-    const { data: liveTvSections, isPending: isLiveTvPending } = useLiveTvSearch(parentId, collectionType, searchTerm);
+    const artistsQuery = useArtistsSearch(parentId, collectionType, searchTerm);
+    const peopleQuery = usePeopleSearch(parentId, collectionType, searchTerm);
+    const studiosQuery = useStudiosSearch(parentId, collectionType, searchTerm);
+    const videosQuery = useVideoSearch(parentId, collectionType, searchTerm);
+    const programsQuery = useProgramsSearch(parentId, collectionType, searchTerm);
+    const liveTvQuery = useLiveTvSearch(parentId, collectionType, searchTerm);
     const { api, user } = useApi();
     const userId = user?.Id;
 
-    const isArtistsEnabled = !isArtistsPending || (collectionType && !isMusic(collectionType));
-    const isPeopleEnabled = !isPeoplePending || (collectionType && !isMovies(collectionType) && !isTVShows(collectionType));
-    const isStudiosEnabled = !isStudiosPending || (collectionType && !isMovies(collectionType) && !isTVShows(collectionType));
-    const isVideosEnabled = !isVideosPending || collectionType;
-    const isProgramsEnabled = !isProgramsPending || collectionType;
-    const isLiveTvEnabled = !isLiveTvPending || !collectionType || !isLivetv(collectionType);
+    const isLiveTvCollection = !!collectionType && isLivetv(collectionType);
+    const itemTypes: BaseItemKind[] = useMemo(() => getItemTypesFromCollectionType(collectionType), [collectionType]);
 
-    return useQuery({
+    // Runs in parallel with the searches above
+    const itemsQuery = useQuery({
         queryKey: ['Search', 'Items', collectionType, parentId, searchTerm],
-        queryFn: async ({ signal }) => {
-            if (liveTvSections && collectionType && isLivetv(collectionType)) {
-                return sortSections(liveTvSections);
-            }
-
-            const sections: Section[] = [];
-
-            addSection(sections, 'Artists', artists?.Items, {
-                coverImage: true
-            });
-
-            addSection(sections, 'Programs', programs?.Items, {
-                ...LIVETV_CARD_OPTIONS
-            });
-
-            addSection(sections, 'People', people?.Items, {
-                coverImage: true
-            });
-
-            addSection(sections, 'Studios', studios?.Items, {
-                shape: CardShape.SquareOverflow
-            });
-
-            addSection(sections, 'HeaderVideos', videos?.Items, {
-                showParentTitle: true
-            });
-
-            const itemTypes: BaseItemKind[] = getItemTypesFromCollectionType(collectionType);
-
-            const searchData = await fetchItemsByType(
+        queryFn: ({ signal }) => {
+            return fetchItemsByType(
                 api!,
                 userId,
                 {
@@ -79,30 +52,86 @@ export const useSearchItems = (
                 },
                 { signal }
             );
-
-            if (searchData.Items) {
-                for (const itemType of itemTypes) {
-                    const items: BaseItemDto[] = [];
-                    for (const searchItem of searchData.Items) {
-                        if (searchItem.Type === itemType) {
-                            items.push(searchItem);
-                        }
-                    }
-                    addSection(sections, getTitleFromType(itemType), items, getCardOptionsFromType(itemType));
-                }
-            }
-
-            return sortSections(sections);
         },
-        enabled: (
-            !!api
-            && !!userId
-            && !!isArtistsEnabled
-            && !!isPeopleEnabled
-            && !!isStudiosEnabled
-            && !!isVideosEnabled
-            && !!isLiveTvEnabled
-            && !!isProgramsEnabled
-        )
+        enabled: !!api && !!userId && !isLiveTvCollection
     });
+
+    const isPending = (
+        !api
+        || !userId
+        || isWaiting(artistsQuery)
+        || isWaiting(peopleQuery)
+        || isWaiting(studiosQuery)
+        || isWaiting(videosQuery)
+        || isWaiting(programsQuery)
+        || isWaiting(liveTvQuery)
+        || isWaiting(itemsQuery)
+    );
+
+    const artists = artistsQuery.data;
+    const people = peopleQuery.data;
+    const studios = studiosQuery.data;
+    const videos = videosQuery.data;
+    const programs = programsQuery.data;
+    const liveTvSections = liveTvQuery.data;
+    const searchData = itemsQuery.data;
+
+    const data = useMemo(() => {
+        if (isPending) {
+            return undefined;
+        }
+
+        if (liveTvSections && isLiveTvCollection) {
+            return sortSections(liveTvSections);
+        }
+
+        const sections: Section[] = [];
+
+        addSection(sections, 'Artists', artists?.Items, {
+            coverImage: true
+        });
+
+        addSection(sections, 'Programs', programs?.Items, {
+            ...LIVETV_CARD_OPTIONS
+        });
+
+        addSection(sections, 'People', people?.Items, {
+            coverImage: true
+        });
+
+        addSection(sections, 'Studios', studios?.Items, {
+            shape: CardShape.SquareOverflow
+        });
+
+        addSection(sections, 'HeaderVideos', videos?.Items, {
+            showParentTitle: true
+        });
+
+        if (searchData?.Items) {
+            for (const itemType of itemTypes) {
+                const items: BaseItemDto[] = [];
+                for (const searchItem of searchData.Items) {
+                    if (searchItem.Type === itemType) {
+                        items.push(searchItem);
+                    }
+                }
+                addSection(sections, getTitleFromType(itemType), items, getCardOptionsFromType(itemType));
+            }
+        }
+
+        return sortSections(sections);
+    }, [
+        isPending,
+        isLiveTvCollection,
+        itemTypes,
+        artists,
+        people,
+        studios,
+        videos,
+        programs,
+        liveTvSections,
+        searchData
+    ]);
+
+    return { data, isPending };
 };
